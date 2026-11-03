@@ -447,6 +447,22 @@
   },
   {
     "ContainingType": "ServerFurniture.Controllers.PaymentsController",
+    "Method": "GetPaymentByOrderId",
+    "RelativePath": "api/Payments/order/{orderId}",
+    "HttpMethod": "GET",
+    "IsController": true,
+    "Order": 0,
+    "Parameters": [
+      {
+        "Name": "orderId",
+        "Type": "System.Int32",
+        "IsRequired": true
+      }
+    ],
+    "ReturnTypes": []
+  },
+  {
+    "ContainingType": "ServerFurniture.Controllers.PaymentsController",
     "Method": "HandleSepayWebhook",
     "RelativePath": "api/Payments/sepay-webhook",
     "HttpMethod": "POST",

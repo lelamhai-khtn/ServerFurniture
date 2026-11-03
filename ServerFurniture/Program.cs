@@ -36,6 +36,8 @@ builder.Services.AddAuthentication(options =>
 });
 
 builder.Services.AddScoped<ITokenService, TokenService>();
+builder.Services.AddScoped<IEmailService, EmailService>();
+builder.Services.AddSingleton<IOtpService, OtpService>();
 builder.Services.AddHttpClient();
 builder.Services.AddHttpClient<IOSRMService, OSRMService>();
 

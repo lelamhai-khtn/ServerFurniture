@@ -14,14 +14,32 @@ public class AuthController : ControllerBase
     private readonly ITokenService _tokens;
     private readonly IConfiguration _config;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly IEmailService _emailService;
+    private readonly IOtpService _otpService;
 
-    public AuthController(FurnitureContext db, ITokenService tokens, IConfiguration config, IHttpClientFactory httpClientFactory)
+    public AuthController(
+        FurnitureContext db,
+        ITokenService tokens,
+        IConfiguration config,
+        IHttpClientFactory httpClientFactory,
+        IEmailService emailService,
+        IOtpService otpService)
     {
         _db = db;
         _tokens = tokens;
         _config = config;
         _httpClientFactory = httpClientFactory;
+        _emailService = emailService;
+        _otpService = otpService;
     }
+
+    public record ForgotPasswordRequest(string Email);
+
+    public record VerifyOtpRequest(string Email, string Otp);
+
+    public record VerifyOtpResponse(string Message, string ResetToken);
+
+    public record ResetPasswordRequest(string Email, string ResetToken, string NewPassword);
 
     public record LoginRequest(string Email, string Password);
 
@@ -205,5 +223,92 @@ public class AuthController : ControllerBase
 
         var access = _tokens.CreateAccessToken(existing.User!);
         return Ok(new TokenResponse(access, newRefresh.Token, newRefresh.ExpiresAt));
+    }
+
+    [HttpPost("forgot-password")]
+    public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.Email))
+            return BadRequest(new { message = "Email không được để trống" });
+
+        var normalizedEmail = req.Email.Trim().ToLower();
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == normalizedEmail);
+
+        if (user == null)
+        {
+            return NotFound(new { message = "Email không tồn tại trong hệ thống" });
+        }
+
+        // Tạo mã OTP 6 số ngẫu nhiên có hiệu lực 5 phút
+        var otp = _otpService.GenerateOtp(normalizedEmail, TimeSpan.FromMinutes(5));
+
+        try
+        {
+            await _emailService.SendOtpEmailAsync(normalizedEmail, otp);
+            return Ok(new { message = "Mã xác thực OTP đã được gửi đến email của bạn" });
+        }
+        catch (Exception)
+        {
+            return StatusCode(500, new { message = "Không thể gửi email lúc này. Vui lòng thử lại sau." });
+        }
+    }
+
+    [HttpPost("verify-otp")]
+    public IActionResult VerifyOtp([FromBody] VerifyOtpRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.Email) || string.IsNullOrWhiteSpace(req.Otp))
+            return BadRequest(new { message = "Email và mã OTP không được để trống" });
+
+        var normalizedEmail = req.Email.Trim().ToLower();
+        var isValid = _otpService.VerifyOtp(normalizedEmail, req.Otp.Trim(), out var resetToken);
+
+        if (!isValid)
+        {
+            return BadRequest(new { message = "Mã xác thực không hợp lệ hoặc đã hết hạn" });
+        }
+
+        return Ok(new VerifyOtpResponse("Xác thực thành công", resetToken!));
+    }
+
+    [HttpPost("reset-password")]
+    public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.Email) || string.IsNullOrWhiteSpace(req.ResetToken) || string.IsNullOrWhiteSpace(req.NewPassword))
+            return BadRequest(new { message = "Dữ liệu yêu cầu không đầy đủ" });
+
+        if (req.NewPassword.Length < 6)
+            return BadRequest(new { message = "Mật khẩu mới phải có ít nhất 6 ký tự" });
+
+        var normalizedEmail = req.Email.Trim().ToLower();
+        var isValidToken = _otpService.ValidateResetToken(normalizedEmail, req.ResetToken);
+
+        if (!isValidToken)
+        {
+            return BadRequest(new { message = "Phiên đặt lại mật khẩu không hợp lệ hoặc đã hết hạn" });
+        }
+
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == normalizedEmail);
+        if (user == null)
+        {
+            return NotFound(new { message = "Tài khoản không tồn tại" });
+        }
+
+        // Cập nhật mật khẩu mới đã hash
+        user.PasswordHash = PasswordHasher.Hash(req.NewPassword);
+        _db.Users.Update(user);
+
+        // Thu hồi toàn bộ refresh tokens cũ để bắt đăng nhập lại
+        var refreshTokens = await _db.RefreshTokens.Where(r => r.UserId == user.UserId && !r.Revoked).ToListAsync();
+        foreach (var rf in refreshTokens)
+        {
+            rf.Revoked = true;
+        }
+
+        await _db.SaveChangesAsync();
+
+        // Xóa phiên OTP
+        _otpService.Invalidate(normalizedEmail);
+
+        return Ok(new { message = "Đặt lại mật khẩu thành công. Vui lòng đăng nhập với mật khẩu mới." });
     }
 }

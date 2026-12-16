@@ -11,301 +11,160 @@ namespace ServerFurniture.Controllers;
 [Route("api/[controller]")]
 public class OrdersController : ControllerBase
 {
-    private readonly FurnitureContext _db;
-    private readonly IConfiguration _config;
+    private const string WaitingStatus = "Chờ xác nhận";
+    private const string DeliveredStatus = "Đã giao";
+    private const string CancelledStatus = "Đã hủy";
 
-    public OrdersController(FurnitureContext db, IConfiguration config)
+    private readonly FurnitureContext _db;
+    private readonly IConfiguration _configuration;
+
+    public OrdersController(FurnitureContext db, IConfiguration configuration)
     {
         _db = db;
-        _config = config;
+        _configuration = configuration;
     }
 
-    private int GetUserId() =>
-        int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)
-            ?? User.FindFirstValue("sub")
-            ?? throw new UnauthorizedAccessException());
+    private int GetUserId()
+    {
+        var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        if (!int.TryParse(userId, out var parsedUserId))
+            throw new UnauthorizedAccessException("Token không chứa user ID hợp lệ.");
+        return parsedUserId;
+    }
 
     // POST /api/orders
     [HttpPost]
     public async Task<IActionResult> CreateOrder([FromBody] CreateOrderRequest request)
     {
-        if (request == null || request.CartIds == null || request.CartIds.Count == 0)
+        if (request?.CartIds == null || request.CartIds.Count == 0)
             return BadRequest(new { message = "Danh sách sản phẩm không được để trống" });
-
         if (string.IsNullOrWhiteSpace(request.ShippingAddress))
             return BadRequest(new { message = "Địa chỉ giao hàng không được để trống" });
 
         var userId = GetUserId();
-
-        // Lấy các sản phẩm từ giỏ hàng
+        var cartIds = request.CartIds.Distinct().ToArray();
         var cartItems = await _db.Carts
-            .Where(c => c.UserId == userId && request.CartIds.Contains(c.CartId))
-            .Include(c => c.Product)
+            .Where(item => item.UserId == userId && cartIds.Contains(item.CartId))
+            .Include(item => item.Product)
             .ToListAsync();
 
-        if (cartItems.Count == 0)
-            return NotFound(new { message = "Không tìm thấy sản phẩm trong giỏ hàng" });
+        if (cartItems.Count != cartIds.Length)
+            return NotFound(new { message = "Không tìm thấy đầy đủ sản phẩm trong giỏ hàng của bạn" });
 
-        try
+        var gateway = string.IsNullOrWhiteSpace(request.PaymentGateway) ? "COD" : request.PaymentGateway.Trim();
+        var isSepay = gateway.Equals("Sepay", StringComparison.OrdinalIgnoreCase);
+        var order = new Order
         {
-            decimal totalAmount = 0;
+            UserId = userId,
+            OrderStatus = WaitingStatus,
+            ShippingAddress = request.ShippingAddress.Trim(),
+            DeliveryDate = request.DeliveryDate,
+            DeliveryTimeSlot = request.DeliveryTimeSlot,
+            CreatedAt = DateTime.UtcNow
+        };
 
-            // Tạo đơn hàng
-            var order = new Order
+        foreach (var cartItem in cartItems)
+        {
+            var price = cartItem.Product.DiscountPrice ?? cartItem.Product.Price;
+            order.TotalAmount += price * cartItem.Quantity;
+            order.OrderItems.Add(new OrderItem
             {
-                UserId = userId,
-                OrderStatus = "Chờ xác nhận",
-                ShippingAddress = request.ShippingAddress,
-                DeliveryDate = request.DeliveryDate,
-                DeliveryTimeSlot = request.DeliveryTimeSlot,
-                CreatedAt = DateTime.UtcNow
-            };
-
-            _db.Orders.Add(order);
-            await _db.SaveChangesAsync();
-
-            // Tạo các order item
-            foreach (var cartItem in cartItems)
-            {
-                var unitPrice = cartItem.Product.DiscountPrice ?? cartItem.Product.Price;
-                var itemTotal = unitPrice * cartItem.Quantity;
-                totalAmount += itemTotal;
-
-                var orderItem = new OrderItem
-                {
-                    OrderId = order.OrderId,
-                    ProductId = cartItem.ProductId,
-                    Quantity = cartItem.Quantity,
-                    UnitPrice = unitPrice,
-                    ProductName = cartItem.Product.ProductName,
-                    Color = cartItem.Product.Color,
-                    UpholsteryMaterial = cartItem.Product.UpholsteryMaterial
-                };
-
-                _db.OrderItems.Add(orderItem);
-            }
-
-            // Cập nhật tổng tiền đơn hàng
-            order.TotalAmount = totalAmount;
-
-            // Xử lý lưu thông tin thanh toán vào bảng Payments
-            var gateway = string.IsNullOrWhiteSpace(request.PaymentGateway) ? "COD" : request.PaymentGateway.Trim();
-            var isSepay = gateway.Equals("Sepay", StringComparison.OrdinalIgnoreCase);
-            var paymentStatus = isSepay ? "Chờ thanh toán" : "Chưa thanh toán";
-
-            var payment = new Payment
-            {
-                OrderId = order.OrderId,
-                PaymentGateway = gateway,
-                PaymentStatus = paymentStatus,
-                PaidAt = null
-            };
-
-            _db.Payments.Add(payment);
-
-            // Xóa các item khỏi giỏ hàng
-            _db.Carts.RemoveRange(cartItems);
-
-            await _db.SaveChangesAsync();
-
-            // Nếu là SePay: tạo sẵn link ảnh mã QR và thông tin chuyển khoản cho client
-            string? qrCodeUrl = null;
-            string? bank = null;
-            string? accountNumber = null;
-            string? transferContent = null;
-
-            if (isSepay)
-            {
-                bank = _config["Sepay:Bank"] ?? "MBBank";
-                accountNumber = _config["Sepay:AccountNumber"] ?? "0985257578";
-                var prefix = _config["Sepay:Prefix"] ?? "DH";
-                transferContent = $"{prefix}{order.OrderId}";
-                var amountInt = (long)Math.Round(order.TotalAmount);
-
-                // Link ảnh mã QR chuẩn từ SePay
-                qrCodeUrl = $"https://qr.sepay.vn/img?acc={accountNumber}&bank={bank}&amount={amountInt}&des={transferContent}";
-            }
-
-            return Ok(new
-            {
-                message = "Tạo đơn hàng thành công",
-                orderId = order.OrderId,
-                orderStatus = order.OrderStatus,
-                totalAmount = order.TotalAmount,
-                shippingAddress = order.ShippingAddress,
-                payment = new
-                {
-                    paymentId = payment.PaymentId,
-                    paymentGateway = payment.PaymentGateway,
-                    paymentStatus = payment.PaymentStatus,
-                    qrCodeUrl,
-                    bank,
-                    accountNumber,
-                    transferContent
-                },
-                createdAt = order.CreatedAt
+                Order = order,
+                ProductId = cartItem.ProductId,
+                ProductName = cartItem.Product.ProductName,
+                Quantity = cartItem.Quantity,
+                UnitPrice = price,
+                Color = cartItem.Product.Color,
+                UpholsteryMaterial = cartItem.Product.UpholsteryMaterial
             });
         }
-        catch (Exception ex)
+
+        var payment = new Payment
         {
-            return StatusCode(500, new { message = "Lỗi khi tạo đơn hàng", error = ex.Message });
-        }
-    }
+            Order = order,
+            PaymentGateway = gateway,
+            PaymentStatus = isSepay ? "Chờ thanh toán" : "Chưa thanh toán"
+        };
+        order.Payment = payment;
 
-    // GET /api/orders
-    [HttpGet]
-    public async Task<IActionResult> GetOrders(int? skip = null, int? take = null, string? status = null)
-    {
-        var userId = GetUserId();
-        int skipCount = skip ?? 0;
-        int takeCount = take ?? 10;
+        _db.Orders.Add(order);
+        _db.Carts.RemoveRange(cartItems);
+        await _db.SaveChangesAsync();
 
-        IQueryable<Order> query = _db.Orders
-            .Where(o => o.UserId == userId)
-            .Include(o => o.OrderItems)
-            .ThenInclude(oi => oi.Product)
-            .Include(o => o.Payment);
-
-        // Lọc theo status nếu có
-        if (!string.IsNullOrWhiteSpace(status))
+        string? qrCodeUrl = null;
+        string? bank = null;
+        string? accountNumber = null;
+        string? transferContent = null;
+        if (isSepay)
         {
-            query = query.Where(o => o.OrderStatus == status);
+            bank = _configuration["Sepay:Bank"] ?? "MBBank";
+            accountNumber = _configuration["Sepay:AccountNumber"] ?? "0985257578";
+            transferContent = $"{_configuration["Sepay:Prefix"] ?? "DH"}{order.OrderId}";
+            var amount = (long)Math.Round(order.TotalAmount);
+            qrCodeUrl = $"https://qr.sepay.vn/img?acc={Uri.EscapeDataString(accountNumber)}&bank={Uri.EscapeDataString(bank)}&amount={amount}&des={Uri.EscapeDataString(transferContent)}";
         }
-
-        var orders = await query
-            .OrderByDescending(o => o.CreatedAt)
-            .Skip(skipCount)
-            .Take(takeCount)
-            .Select(o => new
-            {
-                o.OrderId,
-                o.OrderStatus,
-                o.TotalAmount,
-                o.ShippingAddress,
-                o.DeliveryDate,
-                o.DeliveryTimeSlot,
-                PaymentGateway = o.Payment != null ? o.Payment.PaymentGateway : "COD",
-                PaymentStatus = o.Payment != null ? o.Payment.PaymentStatus : "Chưa thanh toán",
-                o.CreatedAt,
-                ItemCount = o.OrderItems.Count
-            })
-            .ToListAsync();
-
-        var totalCount = await query.CountAsync();
 
         return Ok(new
         {
-            message = "Lấy danh sách đơn hàng thành công",
-            totalCount,
-            count = orders.Count,
-            orders
-        });
-    }
-
-    // GET /api/orders/{id}
-    [HttpGet("{id:int}")]
-    public async Task<IActionResult> GetOrderDetail(int id)
-    {
-        var userId = GetUserId();
-
-        var order = await _db.Orders
-            .Where(o => o.OrderId == id && o.UserId == userId)
-            .Include(o => o.OrderItems)
-            .ThenInclude(oi => oi.Product)
-            .Include(o => o.Payment)
-            .FirstOrDefaultAsync();
-
-        if (order == null)
-            return NotFound(new { message = "Không tìm thấy đơn hàng" });
-
-        return Ok(new
-        {
+            message = "Tạo đơn hàng thành công",
             orderId = order.OrderId,
-            userId = order.UserId,
             orderStatus = order.OrderStatus,
             totalAmount = order.TotalAmount,
             shippingAddress = order.ShippingAddress,
-            deliveryDate = order.DeliveryDate,
-            deliveryTimeSlot = order.DeliveryTimeSlot,
-            payment = order.Payment != null ? new
-            {
-                order.Payment.PaymentId,
-                order.Payment.PaymentGateway,
-                order.Payment.PaymentStatus,
-                order.Payment.TransactionId,
-                order.Payment.PaidAt
-            } : null,
-            createdAt = order.CreatedAt,
-            items = order.OrderItems.Select(oi => new
-            {
-                oi.OrderItemId,
-                oi.ProductId,
-                oi.ProductName,
-                oi.Quantity,
-                oi.UnitPrice,
-                oi.Color,
-                oi.UpholsteryMaterial,
-                itemTotal = oi.Quantity * oi.UnitPrice
-            })
+            payment = new { payment.PaymentId, payment.PaymentGateway, payment.PaymentStatus, qrCodeUrl, bank, accountNumber, transferContent },
+            createdAt = order.CreatedAt
         });
     }
 
-    // PUT /api/orders/{id}/status
-    [HttpPut("{id:int}/status")]
-    public async Task<IActionResult> UpdateOrderStatus(int id, [FromBody] UpdateOrderStatusRequest request)
+    // GET /api/orders/delivered
+    [HttpGet("delivered")]
+    public Task<IActionResult> GetDeliveredOrders() => GetOrdersAsync(DeliveredStatus);
+
+    // GET /api/orders/cancelled
+    [HttpGet("cancelled")]
+    public Task<IActionResult> GetCancelledOrders() => GetOrdersAsync(CancelledStatus);
+
+    // GET /api/orders/active
+    [HttpGet("active")]
+    public Task<IActionResult> GetActiveOrders() => GetOrdersAsync(excludeDeliveredAndCancelled: true);
+
+    private async Task<IActionResult> GetOrdersAsync(string? status = null, bool excludeDeliveredAndCancelled = false)
     {
-        if (request == null || string.IsNullOrWhiteSpace(request.Status))
-            return BadRequest(new { message = "Trạng thái không được để trống" });
-
         var userId = GetUserId();
-        var order = await _db.Orders.FirstOrDefaultAsync(o => o.OrderId == id && o.UserId == userId);
+        var query = _db.Orders.AsNoTracking().Where(order => order.UserId == userId);
 
-        if (order == null)
-            return NotFound(new { message = "Không tìm thấy đơn hàng" });
-
-        order.OrderStatus = request.Status;
-        await _db.SaveChangesAsync();
-
-        return Ok(new
+        if (excludeDeliveredAndCancelled)
         {
-            message = "Cập nhật trạng thái đơn hàng thành công",
-            orderId = order.OrderId,
-            orderStatus = order.OrderStatus
-        });
-    }
-
-    // PUT /api/orders/{id}/delivery
-    [HttpPut("{id:int}/delivery")]
-    public async Task<IActionResult> UpdateDeliveryInfo(int id, [FromBody] UpdateDeliveryRequest request)
-    {
-        if (request == null)
-            return BadRequest(new { message = "Thông tin giao hàng không hợp lệ" });
-
-        var userId = GetUserId();
-        var order = await _db.Orders.FirstOrDefaultAsync(o => o.OrderId == id && o.UserId == userId);
-
-        if (order == null)
-            return NotFound(new { message = "Không tìm thấy đơn hàng" });
-
-        if (!string.IsNullOrWhiteSpace(request.ShippingAddress))
-            order.ShippingAddress = request.ShippingAddress;
-
-        if (request.DeliveryDate.HasValue)
-            order.DeliveryDate = request.DeliveryDate;
-
-        if (!string.IsNullOrWhiteSpace(request.DeliveryTimeSlot))
-            order.DeliveryTimeSlot = request.DeliveryTimeSlot;
-
-        await _db.SaveChangesAsync();
-
-        return Ok(new
+            query = query.Where(order => order.OrderStatus == null ||
+                (order.OrderStatus != DeliveredStatus && order.OrderStatus != CancelledStatus));
+        }
+        else if (status != null)
         {
-            message = "Cập nhật thông tin giao hàng thành công",
-            orderId = order.OrderId,
-            shippingAddress = order.ShippingAddress,
-            deliveryDate = order.DeliveryDate,
-            deliveryTimeSlot = order.DeliveryTimeSlot
-        });
+            query = query.Where(order => order.OrderStatus == status);
+        }
+
+        var orders = await query.OrderByDescending(order => order.CreatedAt)
+            .Select(order => new
+            {
+                order.OrderId,
+                order.OrderStatus,
+                order.TotalAmount,
+                order.ShippingAddress,
+                order.DeliveryDate,
+                order.DeliveryTimeSlot,
+                PaymentGateway = order.Payment != null ? order.Payment.PaymentGateway : "COD",
+                PaymentStatus = order.Payment != null ? order.Payment.PaymentStatus : "Chưa thanh toán",
+                order.CreatedAt,
+                ItemCount = order.OrderItems.Count,
+                Items = order.OrderItems.Select(item => new
+                {
+                    item.OrderItemId, item.ProductId, item.ProductName, item.Quantity,
+                    item.UnitPrice, item.Color, item.UpholsteryMaterial,
+                    ItemTotal = item.Quantity * item.UnitPrice
+                }).ToList()
+            }).ToListAsync();
+
+        return Ok(new { count = orders.Count, orders });
     }
 
     // DELETE /api/orders/{id}
@@ -313,60 +172,15 @@ public class OrdersController : ControllerBase
     public async Task<IActionResult> CancelOrder(int id)
     {
         var userId = GetUserId();
-        var order = await _db.Orders
-            .Include(o => o.OrderItems)
-            .FirstOrDefaultAsync(o => o.OrderId == id && o.UserId == userId);
-
+        var order = await _db.Orders.FirstOrDefaultAsync(item => item.OrderId == id && item.UserId == userId);
         if (order == null)
             return NotFound(new { message = "Không tìm thấy đơn hàng" });
-
-        // Chỉ có thể hủy đơn hàng đang chờ xác nhận
-        if (order.OrderStatus != "Chờ xác nhận")
+        if (order.OrderStatus != WaitingStatus)
             return BadRequest(new { message = "Chỉ có thể hủy đơn hàng đang chờ xác nhận" });
 
-        order.OrderStatus = "Đã hủy";
+        order.OrderStatus = CancelledStatus;
         await _db.SaveChangesAsync();
-
-        return Ok(new
-        {
-            message = "Hủy đơn hàng thành công",
-            orderId = order.OrderId,
-            orderStatus = order.OrderStatus
-        });
-    }
-
-    // GET /api/orders/statistics
-    [HttpGet("statistics")]
-    public async Task<IActionResult> GetOrderStatistics()
-    {
-        var userId = GetUserId();
-
-        var stats = await _db.Orders
-            .Where(o => o.UserId == userId)
-            .GroupBy(o => o.OrderStatus)
-            .Select(g => new
-            {
-                status = g.Key,
-                count = g.Count(),
-                totalAmount = g.Sum(o => o.TotalAmount)
-            })
-            .ToListAsync();
-
-        var totalOrders = await _db.Orders
-            .Where(o => o.UserId == userId)
-            .CountAsync();
-
-        var totalSpent = await _db.Orders
-            .Where(o => o.UserId == userId)
-            .SumAsync(o => o.TotalAmount);
-
-        return Ok(new
-        {
-            message = "Lấy thống kê đơn hàng thành công",
-            totalOrders,
-            totalSpent,
-            byStatus = stats
-        });
+        return Ok(new { message = "Hủy đơn hàng thành công", orderId = order.OrderId, orderStatus = order.OrderStatus });
     }
 }
 
@@ -376,17 +190,5 @@ public class CreateOrderRequest
     public string? ShippingAddress { get; set; }
     public DateOnly? DeliveryDate { get; set; }
     public string? DeliveryTimeSlot { get; set; }
-    public string? PaymentGateway { get; set; } // "COD" hoặc "Sepay" (mặc định "COD" nếu để trống)
-}
-
-public class UpdateOrderStatusRequest
-{
-    public string? Status { get; set; }
-}
-
-public class UpdateDeliveryRequest
-{
-    public string? ShippingAddress { get; set; }
-    public DateOnly? DeliveryDate { get; set; }
-    public string? DeliveryTimeSlot { get; set; }
+    public string? PaymentGateway { get; set; }
 }

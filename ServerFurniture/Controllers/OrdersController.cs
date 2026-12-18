@@ -11,9 +11,9 @@ namespace ServerFurniture.Controllers;
 [Route("api/[controller]")]
 public class OrdersController : ControllerBase
 {
-    private const string WaitingStatus = "Chờ xác nhận";
-    private const string DeliveredStatus = "Đã giao";
-    private const string CancelledStatus = "Đã hủy";
+    private const string WaitingStatus = "Pending Confirmation";
+    private const string DeliveredStatus = "Delivered";
+    private const string CancelledStatus = "Cancelled";
 
     private readonly FurnitureContext _db;
     private readonly IConfiguration _configuration;
@@ -28,7 +28,7 @@ public class OrdersController : ControllerBase
     {
         var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
         if (!int.TryParse(userId, out var parsedUserId))
-            throw new UnauthorizedAccessException("Token không chứa user ID hợp lệ.");
+            throw new UnauthorizedAccessException("The token does not contain a valid user ID.");
         return parsedUserId;
     }
 
@@ -37,9 +37,9 @@ public class OrdersController : ControllerBase
     public async Task<IActionResult> CreateOrder([FromBody] CreateOrderRequest request)
     {
         if (request?.CartIds == null || request.CartIds.Count == 0)
-            return BadRequest(new { message = "Danh sách sản phẩm không được để trống" });
+            return BadRequest(new { message = "The product list cannot be empty." });
         if (string.IsNullOrWhiteSpace(request.ShippingAddress))
-            return BadRequest(new { message = "Địa chỉ giao hàng không được để trống" });
+            return BadRequest(new { message = "The shipping address is required." });
 
         var userId = GetUserId();
         var cartIds = request.CartIds.Distinct().ToArray();
@@ -49,7 +49,7 @@ public class OrdersController : ControllerBase
             .ToListAsync();
 
         if (cartItems.Count != cartIds.Length)
-            return NotFound(new { message = "Không tìm thấy đầy đủ sản phẩm trong giỏ hàng của bạn" });
+            return NotFound(new { message = "Not all requested items were found in your cart." });
 
         var gateway = string.IsNullOrWhiteSpace(request.PaymentGateway) ? "COD" : request.PaymentGateway.Trim();
         var isSepay = gateway.Equals("Sepay", StringComparison.OrdinalIgnoreCase);
@@ -83,7 +83,7 @@ public class OrdersController : ControllerBase
         {
             Order = order,
             PaymentGateway = gateway,
-            PaymentStatus = isSepay ? "Chờ thanh toán" : "Chưa thanh toán"
+            PaymentStatus = isSepay ? "Waiting for payment" : "Unpaid"
         };
         order.Payment = payment;
 
@@ -106,7 +106,7 @@ public class OrdersController : ControllerBase
 
         return Ok(new
         {
-            message = "Tạo đơn hàng thành công",
+            message = "Order created successfully.",
             orderId = order.OrderId,
             orderStatus = order.OrderStatus,
             totalAmount = order.TotalAmount,
@@ -153,7 +153,7 @@ public class OrdersController : ControllerBase
                 order.DeliveryDate,
                 order.DeliveryTimeSlot,
                 PaymentGateway = order.Payment != null ? order.Payment.PaymentGateway : "COD",
-                PaymentStatus = order.Payment != null ? order.Payment.PaymentStatus : "Chưa thanh toán",
+                PaymentStatus = order.Payment != null ? order.Payment.PaymentStatus : "Unpaid",
                 order.CreatedAt,
                 ItemCount = order.OrderItems.Count,
                 Items = order.OrderItems.Select(item => new
@@ -167,6 +167,52 @@ public class OrdersController : ControllerBase
         return Ok(new { count = orders.Count, orders });
     }
 
+    // GET /api/orders/{id}
+    [HttpGet("{id:int}")]
+    public async Task<IActionResult> GetOrderDetail(int id)
+    {
+        var userId = GetUserId();
+        var order = await _db.Orders
+            .AsNoTracking()
+            .Where(item => item.OrderId == id && item.UserId == userId)
+            .Select(item => new
+            {
+                item.OrderId,
+                item.OrderStatus,
+                item.TotalAmount,
+                item.ShippingAddress,
+                item.DeliveryDate,
+                item.DeliveryTimeSlot,
+                item.CreatedAt,
+                Payment = item.Payment == null ? null : new
+                {
+                    item.Payment.PaymentId,
+                    item.Payment.PaymentGateway,
+                    item.Payment.PaymentStatus,
+                    item.Payment.TransactionId,
+                    item.Payment.PaidAt
+                },
+                Items = item.OrderItems.Select(orderItem => new
+                {
+                    orderItem.OrderItemId,
+                    orderItem.ProductId,
+                    orderItem.ProductName,
+                    ImageUrl = orderItem.Product != null ? orderItem.Product.ImageUrl : null,
+                    orderItem.Quantity,
+                    orderItem.UnitPrice,
+                    orderItem.Color,
+                    orderItem.UpholsteryMaterial,
+                    ItemTotal = orderItem.Quantity * orderItem.UnitPrice
+                }).ToList()
+            })
+            .FirstOrDefaultAsync();
+
+        if (order == null)
+            return NotFound(new { message = "Order not found." });
+
+        return Ok(order);
+    }
+
     // DELETE /api/orders/{id}
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> CancelOrder(int id)
@@ -174,13 +220,13 @@ public class OrdersController : ControllerBase
         var userId = GetUserId();
         var order = await _db.Orders.FirstOrDefaultAsync(item => item.OrderId == id && item.UserId == userId);
         if (order == null)
-            return NotFound(new { message = "Không tìm thấy đơn hàng" });
+            return NotFound(new { message = "Order not found." });
         if (order.OrderStatus != WaitingStatus)
-            return BadRequest(new { message = "Chỉ có thể hủy đơn hàng đang chờ xác nhận" });
+            return BadRequest(new { message = "Only orders waiting for confirmation can be cancelled." });
 
         order.OrderStatus = CancelledStatus;
         await _db.SaveChangesAsync();
-        return Ok(new { message = "Hủy đơn hàng thành công", orderId = order.OrderId, orderStatus = order.OrderStatus });
+        return Ok(new { message = "Order cancelled successfully.", orderId = order.OrderId, orderStatus = order.OrderStatus });
     }
 }
 

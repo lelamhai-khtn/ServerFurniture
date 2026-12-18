@@ -385,6 +385,22 @@
   },
   {
     "ContainingType": "ServerFurniture.Controllers.OrdersController",
+    "Method": "GetOrderDetail",
+    "RelativePath": "api/Orders/{id}",
+    "HttpMethod": "GET",
+    "IsController": true,
+    "Order": 0,
+    "Parameters": [
+      {
+        "Name": "id",
+        "Type": "System.Int32",
+        "IsRequired": true
+      }
+    ],
+    "ReturnTypes": []
+  },
+  {
+    "ContainingType": "ServerFurniture.Controllers.OrdersController",
     "Method": "CancelOrder",
     "RelativePath": "api/Orders/{id}",
     "HttpMethod": "DELETE",

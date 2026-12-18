@@ -1,6 +1,8 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using ServerFurniture.Data;
+using System.Security.Claims;
 using System.Security.Cryptography;
 using ServerFurniture.Services;
 
@@ -223,6 +225,28 @@ public class AuthController : ControllerBase
 
         var access = _tokens.CreateAccessToken(existing.User!);
         return Ok(new TokenResponse(access, newRefresh.Token, newRefresh.ExpiresAt));
+    }
+
+    [Authorize]
+    [HttpPost("logout")]
+    public async Task<IActionResult> Logout()
+    {
+        var userIdValue = User.FindFirstValue(ClaimTypes.NameIdentifier)
+            ?? User.FindFirstValue("sub");
+
+        if (!int.TryParse(userIdValue, out var userId))
+            return Unauthorized(new { message = "User token không hợp lệ" });
+
+        var refreshTokens = await _db.RefreshTokens
+            .Where(r => r.UserId == userId && !r.Revoked)
+            .ToListAsync();
+
+        foreach (var refreshToken in refreshTokens)
+            refreshToken.Revoked = true;
+
+        await _db.SaveChangesAsync();
+
+        return Ok(new { message = "Đăng xuất thành công khỏi tất cả phiên" });
     }
 
     [HttpPost("forgot-password")]

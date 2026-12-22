@@ -12,10 +12,30 @@ namespace ServerFurniture.Controllers;
 public class ProductsController : ControllerBase
 {
     private readonly FurnitureContext _db;
+    private readonly IWebHostEnvironment _webHostEnvironment;
 
-    public ProductsController(FurnitureContext db)
+    public class CreateProductRequest
+    {
+        public int CategoryId { get; set; }
+        public string ProductName { get; set; } = string.Empty;
+        public string? Description { get; set; }
+        public IFormFile? ImageUrl { get; set; }
+        public decimal Price { get; set; }
+        public decimal? DiscountPrice { get; set; }
+        public int? StockQuantity { get; set; }
+        public string? Color { get; set; }
+        public string? UpholsteryMaterial { get; set; }
+        public double LengthCm { get; set; }
+        public double WidthCm { get; set; }
+        public double HeightCm { get; set; }
+        public double WeightKg { get; set; }
+        public string BaseMaterial { get; set; } = string.Empty;
+    }
+
+    public ProductsController(FurnitureContext db, IWebHostEnvironment webHostEnvironment)
     {
         _db = db;
+        _webHostEnvironment = webHostEnvironment;
     }
 
     private int? GetUserId()
@@ -82,6 +102,46 @@ public class ProductsController : ControllerBase
         };
     }
 
+    private static object MapPagedProductResponse(Product p, string baseUrl)
+    {
+        var discountPercent = (p.Price > 0 && p.DiscountPrice.HasValue && p.DiscountPrice < p.Price)
+            ? Math.Round((1 - (p.DiscountPrice.Value / p.Price)) * 100, 2)
+            : 0;
+        var originalPrice = p.Price;
+        var discountPrice = p.DiscountPrice ?? p.Price;
+
+        var imageUrl = !string.IsNullOrEmpty(p.ImageUrl)
+            ? $"{baseUrl}{p.ImageUrl}"
+            : !string.IsNullOrEmpty(p.Category?.ImageUrl)
+                ? $"{baseUrl}{p.Category.ImageUrl}"
+                : $"{baseUrl}/images/chair.png";
+
+        return new
+        {
+            p.ProductId,
+            p.ProductName,
+            p.Description,
+            p.CategoryId,
+            categoryName = p.Category?.CategoryName,
+            imageUrl,
+            discountPercent,
+            originalPrice,
+            discountPrice,
+            p.Color,
+            p.UpholsteryMaterial,
+            stockQuantity = p.StockQuantity ?? 0,
+            p.BaseMaterial,
+            p.CreatedAt,
+            dimensions = new
+            {
+                p.LengthCm,
+                p.WidthCm,
+                p.HeightCm,
+                p.WeightKg
+            }
+        };
+    }
+
     /// <summary>
     /// Lấy top các sản phẩm có phần trăm giảm giá (discount) cao nhất (mặc định lấy 3 sản phẩm cho banner)
     /// Endpoint: GET /api/products/top-discounts?limit=3 hoặc GET /api/products/best-deals
@@ -114,6 +174,100 @@ public class ProductsController : ControllerBase
         var wishlistedProductIds = await GetWishlistedProductIdsAsync(products.Select(p => p.ProductId));
         var result = products.Select(p => MapProductResponse(p, baseUrl, wishlistedProductIds.Contains(p.ProductId)));
         return Ok(result);
+    }
+
+    [HttpPost]
+    [Consumes("multipart/form-data")]
+    public async Task<IActionResult> Create([FromForm] CreateProductRequest request)
+    {
+        if (request == null || string.IsNullOrWhiteSpace(request.ProductName))
+            return BadRequest(new { message = "Tên sản phẩm không được để trống" });
+
+        var productName = request.ProductName.Trim();
+        if (productName.Length > 255)
+            return BadRequest(new { message = "Tên sản phẩm không được vượt quá 255 ký tự" });
+
+        if (request.CategoryId <= 0)
+            return BadRequest(new { message = "CategoryId không hợp lệ" });
+
+        var category = await _db.Categories.FirstOrDefaultAsync(c => c.CategoryId == request.CategoryId);
+        if (category == null)
+            return BadRequest(new { message = "Danh mục không tồn tại" });
+
+        if (request.Price <= 0)
+            return BadRequest(new { message = "Giá sản phẩm phải lớn hơn 0" });
+
+        if (string.IsNullOrWhiteSpace(request.BaseMaterial))
+            return BadRequest(new { message = "Chất liệu sản phẩm không được để trống" });
+
+        if (request.BaseMaterial.Trim().Length > 100)
+            return BadRequest(new { message = "Chất liệu sản phẩm không được vượt quá 100 ký tự" });
+
+        if (request.Color?.Length > 50)
+            return BadRequest(new { message = "Màu sắc không được vượt quá 50 ký tự" });
+
+        if (request.UpholsteryMaterial?.Length > 100)
+            return BadRequest(new { message = "Chất liệu bọc không được vượt quá 100 ký tự" });
+
+        if (request.StockQuantity < 0)
+            return BadRequest(new { message = "Số lượng tồn kho không được nhỏ hơn 0" });
+
+        if (request.DiscountPrice < 0 || request.DiscountPrice >= request.Price)
+            return BadRequest(new { message = "Giá giảm phải lớn hơn hoặc bằng 0 và nhỏ hơn giá gốc" });
+
+        string? imageUrl = null;
+        if (request.ImageUrl is { Length: > 0 } imageFile)
+        {
+            var allowedExtensions = new[] { ".jpg", ".jpeg", ".png", ".gif" };
+            var fileExtension = Path.GetExtension(imageFile.FileName).ToLowerInvariant();
+            if (!allowedExtensions.Contains(fileExtension))
+                return BadRequest(new { message = "Chỉ hỗ trợ các định dạng: jpg, jpeg, png, gif" });
+
+            const long maxFileSize = 5 * 1024 * 1024;
+            if (imageFile.Length > maxFileSize)
+                return BadRequest(new { message = "Kích thước ảnh tối đa 5MB" });
+
+            var webRootPath = _webHostEnvironment.WebRootPath
+                ?? Path.Combine(_webHostEnvironment.ContentRootPath, "wwwroot");
+            var uploadsFolder = Path.Combine(webRootPath, "images");
+            Directory.CreateDirectory(uploadsFolder);
+
+            var fileName = $"{Guid.NewGuid()}{fileExtension}";
+            var filePath = Path.Combine(uploadsFolder, fileName);
+            await using (var stream = new FileStream(filePath, FileMode.Create))
+            {
+                await imageFile.CopyToAsync(stream);
+            }
+
+            imageUrl = $"/images/{fileName}";
+        }
+
+        var product = new Product
+        {
+            CategoryId = request.CategoryId,
+            Category = category,
+            ProductName = productName,
+            Description = request.Description?.Trim(),
+            ImageUrl = imageUrl,
+            Price = request.Price,
+            DiscountPrice = request.DiscountPrice,
+            StockQuantity = request.StockQuantity ?? 0,
+            Color = request.Color?.Trim(),
+            UpholsteryMaterial = request.UpholsteryMaterial?.Trim(),
+            LengthCm = request.LengthCm,
+            WidthCm = request.WidthCm,
+            HeightCm = request.HeightCm,
+            WeightKg = request.WeightKg,
+            BaseMaterial = request.BaseMaterial.Trim(),
+            CreatedAt = DateTime.UtcNow
+        };
+
+        _db.Products.Add(product);
+        await _db.SaveChangesAsync();
+
+        var baseUrl = $"{Request.Scheme}://{Request.Host}";
+        var result = MapProductResponse(product, baseUrl);
+        return CreatedAtAction(nameof(GetById), new { id = product.ProductId }, result);
     }
 
     /// <summary>
@@ -165,6 +319,43 @@ public class ProductsController : ControllerBase
         var wishlistedProductIds = await GetWishlistedProductIdsAsync(products.Select(p => p.ProductId));
         var result = products.Select(p => MapProductResponse(p, baseUrl, wishlistedProductIds.Contains(p.ProductId)));
         return Ok(result);
+    }
+
+    /// <summary>
+    /// Lấy danh sách tất cả sản phẩm theo trang, mỗi trang có 10 sản phẩm.
+    /// Endpoint: GET /api/products/all?page=1
+    /// </summary>
+    [HttpGet("all")]
+    public async Task<IActionResult> GetAllPaged([FromQuery] int page = 1)
+    {
+        if (page < 1)
+            return BadRequest(new { message = "Số trang phải lớn hơn hoặc bằng 1" });
+
+        const int pageSize = 10;
+        var baseUrl = $"{Request.Scheme}://{Request.Host}";
+
+        var query = _db.Products
+            .AsNoTracking()
+            .Include(p => p.Category)
+            .AsQueryable();
+
+        var totalCount = await query.CountAsync();
+        var products = await query
+            .OrderByDescending(p => p.CreatedAt)
+            .ThenByDescending(p => p.ProductId)
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .ToListAsync();
+
+        var result = products.Select(p => MapPagedProductResponse(p, baseUrl));
+        return Ok(new
+        {
+            page,
+            pageSize,
+            totalCount,
+            totalPages = (int)Math.Ceiling(totalCount / (double)pageSize),
+            items = result
+        });
     }
 
     /// <summary>

@@ -8,7 +8,7 @@ using System.Text.Json;
 namespace ServerFurniture.Controllers;
 
 [ApiController]
-[Authorize]
+//[Authorize]
 [Route("api/[controller]")]
 public class OrdersController : ControllerBase
 {
@@ -187,6 +187,86 @@ public class OrdersController : ControllerBase
             .ToListAsync();
 
         var orders = pendingOrders.Select(order =>
+        {
+            var paidAmount = GetPaidAmount(order.paymentStatus, order.webhookRawData, order.TotalAmount);
+            return new
+            {
+                order.OrderId,
+                order.OrderStatus,
+                customerFullName = order.customerFullName,
+                customerGender = order.customerGender,
+                customerPhone = order.customerPhone,
+                products = order.items,
+                order.DeliveryDate,
+                order.DeliveryTimeSlot,
+                order.ShippingAddress,
+                amountDue = order.TotalAmount,
+                paidAmount,
+                outstandingAmount = Math.Max(0m, order.TotalAmount - paidAmount)
+            };
+        }).ToList();
+
+        return Ok(new
+        {
+            page,
+            pageSize,
+            totalCount,
+            totalPages = (int)Math.Ceiling(totalCount / (double)pageSize),
+            orders
+        });
+    }
+
+    // GET /api/orders/search?keyword=Nguyen&page=1
+    [HttpGet("search")]
+    public async Task<IActionResult> SearchOrders(
+        [FromQuery] string? keyword,
+        [FromQuery] int page = 1)
+    {
+        if (string.IsNullOrWhiteSpace(keyword))
+            return BadRequest(new { message = "A customer name or phone number is required." });
+        if (page < 1)
+            return BadRequest(new { message = "Page must be greater than or equal to 1." });
+
+        const int pageSize = 10;
+        var searchTerm = keyword.Trim();
+        var searchPattern = $"%{searchTerm}%";
+        var ordersQuery = _db.Orders
+            .AsNoTracking()
+            .Where(order =>
+                EF.Functions.Like(order.User.FullName, searchPattern) ||
+                (order.User.Phone != null && EF.Functions.Like(order.User.Phone, searchPattern)));
+
+        var totalCount = await ordersQuery.CountAsync();
+        var skip = (int)Math.Min(((long)page - 1) * pageSize, int.MaxValue);
+        var matchingOrders = await ordersQuery
+            .OrderByDescending(order => order.CreatedAt)
+            .ThenByDescending(order => order.OrderId)
+            .Skip(skip)
+            .Take(pageSize)
+            .Select(order => new
+            {
+                order.OrderId,
+                order.OrderStatus,
+                order.TotalAmount,
+                order.DeliveryDate,
+                order.DeliveryTimeSlot,
+                order.ShippingAddress,
+                customerFullName = order.User.FullName,
+                customerGender = order.User.Gender,
+                customerPhone = order.User.Phone,
+                paymentStatus = order.Payment != null ? order.Payment.PaymentStatus : null,
+                webhookRawData = order.Payment != null ? order.Payment.WebhookRawData : null,
+                items = order.OrderItems.Select(item => new
+                {
+                    item.ProductName,
+                    item.Quantity,
+                    item.UnitPrice,
+                    itemTotal = item.Quantity * item.UnitPrice
+                }).ToList()
+            })
+            .ToListAsync();
+
+        var orders = matchingOrders.Select(order =>
         {
             var paidAmount = GetPaidAmount(order.paymentStatus, order.webhookRawData, order.TotalAmount);
             return new

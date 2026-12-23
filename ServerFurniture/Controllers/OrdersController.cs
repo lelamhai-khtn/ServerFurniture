@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using ServerFurniture.Data;
 using System.Security.Claims;
+using System.Text.Json;
 
 namespace ServerFurniture.Controllers;
 
@@ -11,7 +12,7 @@ namespace ServerFurniture.Controllers;
 [Route("api/[controller]")]
 public class OrdersController : ControllerBase
 {
-    private const string WaitingStatus = "Pending Confirmation";
+    private const string WaitingStatus = "Pending";
     private const string DeliveredStatus = "Delivered";
     private const string CancelledStatus = "Cancelled";
 
@@ -127,6 +128,96 @@ public class OrdersController : ControllerBase
     // GET /api/orders/active
     [HttpGet("active")]
     public Task<IActionResult> GetActiveOrders() => GetOrdersAsync(excludeDeliveredAndCancelled: true);
+
+    // GET /api/orders/management?page=1
+    [HttpGet("management")]
+    public async Task<IActionResult> GetOrdersForManagement([FromQuery] int page = 1)
+    {
+        if (page < 1)
+            return BadRequest(new { message = "Page must be greater than or equal to 1." });
+
+        const int pageSize = 10;
+        var ordersQuery = _db.Orders
+            .AsNoTracking()
+            .Where(order => order.OrderStatus == WaitingStatus);
+        var totalCount = await ordersQuery.CountAsync();
+        var skip = (int)Math.Min(((long)page - 1) * pageSize, int.MaxValue);
+
+        var pendingOrders = await ordersQuery
+            .OrderByDescending(order => order.CreatedAt)
+            .ThenByDescending(order => order.OrderId)
+            .Skip(skip)
+            .Take(pageSize)
+            .Select(order => new
+            {
+                order.OrderId,
+                order.OrderStatus,
+                order.TotalAmount,
+                order.DeliveryDate,
+                order.DeliveryTimeSlot,
+                order.ShippingAddress,
+                customerFullName = order.User.FullName,
+                customerGender = order.User.Gender,
+                paymentStatus = order.Payment != null ? order.Payment.PaymentStatus : null,
+                webhookRawData = order.Payment != null ? order.Payment.WebhookRawData : null,
+                items = order.OrderItems.Select(item => new
+                {
+                    item.ProductName,
+                    item.Quantity,
+                    item.UnitPrice,
+                    itemTotal = item.Quantity * item.UnitPrice
+                }).ToList()
+            })
+            .ToListAsync();
+
+        var orders = pendingOrders.Select(order =>
+        {
+            var paidAmount = GetPaidAmount(order.paymentStatus, order.webhookRawData, order.TotalAmount);
+            return new
+            {
+                order.OrderId,
+                order.OrderStatus,
+                customerFullName = order.customerFullName,
+                customerGender = order.customerGender,
+                products = order.items,
+                order.DeliveryDate,
+                order.DeliveryTimeSlot,
+                order.ShippingAddress,
+                amountDue = order.TotalAmount,
+                paidAmount,
+                outstandingAmount = Math.Max(0m, order.TotalAmount - paidAmount)
+            };
+        }).ToList();
+
+        return Ok(new
+        {
+            page,
+            pageSize,
+            totalCount,
+            totalPages = (int)Math.Ceiling(totalCount / (double)pageSize),
+            orders
+        });
+    }
+
+    private static decimal GetPaidAmount(string? paymentStatus, string? webhookRawData, decimal totalAmount)
+    {
+        if (!string.IsNullOrWhiteSpace(webhookRawData))
+        {
+            try
+            {
+                var payload = JsonSerializer.Deserialize<SepayWebhookPayload>(webhookRawData);
+                if (payload?.TransferAmount > 0)
+                    return payload.TransferAmount;
+            }
+            catch (JsonException)
+            {
+            }
+        }
+
+        return string.Equals(paymentStatus, "Đã thanh toán", StringComparison.OrdinalIgnoreCase)
+            ? totalAmount
+            : 0m;
+    }
 
     private async Task<IActionResult> GetOrdersAsync(string? status = null, bool excludeDeliveredAndCancelled = false)
     {

@@ -94,7 +94,7 @@ public partial class FurnitureContext : DbContext
             entity.Property(e => e.DeliveryTimeSlot).HasMaxLength(50);
             entity.Property(e => e.OrderStatus)
                 .HasMaxLength(50)
-                .HasDefaultValue("Pending Confirmation");
+                .HasDefaultValue("Pending");
             entity.Property(e => e.ShippingAddress).HasMaxLength(500);
             entity.Property(e => e.TotalAmount).HasColumnType("decimal(18, 2)");
 

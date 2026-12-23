@@ -535,6 +535,22 @@
     "ReturnTypes": []
   },
   {
+    "ContainingType": "ServerFurniture.Controllers.OrdersController",
+    "Method": "GetOrdersForManagement",
+    "RelativePath": "api/Orders/management",
+    "HttpMethod": "GET",
+    "IsController": true,
+    "Order": 0,
+    "Parameters": [
+      {
+        "Name": "page",
+        "Type": "System.Int32",
+        "IsRequired": false
+      }
+    ],
+    "ReturnTypes": []
+  },
+  {
     "ContainingType": "ServerFurniture.Controllers.PaymentsController",
     "Method": "GetPaymentByOrderId",
     "RelativePath": "api/Payments/order/{orderId}",

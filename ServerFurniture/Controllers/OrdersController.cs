@@ -13,8 +13,20 @@ namespace ServerFurniture.Controllers;
 public class OrdersController : ControllerBase
 {
     private const string WaitingStatus = "Pending";
+    private const string ConfirmedStatus = "Confirmed";
+    private const string ProcessingStatus = "Processing";
+    private const string ShippingStatus = "Shipping";
     private const string DeliveredStatus = "Delivered";
     private const string CancelledStatus = "Cancelled";
+    private static readonly string[] ValidOrderStatuses =
+    [
+        WaitingStatus,
+        ConfirmedStatus,
+        ProcessingStatus,
+        ShippingStatus,
+        DeliveredStatus,
+        CancelledStatus
+    ];
 
     private readonly FurnitureContext _db;
     private readonly IConfiguration _configuration;
@@ -129,17 +141,20 @@ public class OrdersController : ControllerBase
     [HttpGet("active")]
     public Task<IActionResult> GetActiveOrders() => GetOrdersAsync(excludeDeliveredAndCancelled: true);
 
-    // GET /api/orders/management?page=1
+    // GET /api/orders/management?status=Shipping&page=2
     [HttpGet("management")]
-    public async Task<IActionResult> GetOrdersForManagement([FromQuery] int page = 1)
+    public async Task<IActionResult> GetOrdersForManagement(
+        [FromQuery] string? status = null,
+        [FromQuery] int page = 1)
     {
         if (page < 1)
             return BadRequest(new { message = "Page must be greater than or equal to 1." });
 
         const int pageSize = 10;
+        var requestedStatus = string.IsNullOrWhiteSpace(status) ? WaitingStatus : status.Trim();
         var ordersQuery = _db.Orders
             .AsNoTracking()
-            .Where(order => order.OrderStatus == WaitingStatus);
+            .Where(order => order.OrderStatus == requestedStatus);
         var totalCount = await ordersQuery.CountAsync();
         var skip = (int)Math.Min(((long)page - 1) * pageSize, int.MaxValue);
 
@@ -158,6 +173,7 @@ public class OrdersController : ControllerBase
                 order.ShippingAddress,
                 customerFullName = order.User.FullName,
                 customerGender = order.User.Gender,
+                customerPhone = order.User.Phone,
                 paymentStatus = order.Payment != null ? order.Payment.PaymentStatus : null,
                 webhookRawData = order.Payment != null ? order.Payment.WebhookRawData : null,
                 items = order.OrderItems.Select(item => new
@@ -179,6 +195,7 @@ public class OrdersController : ControllerBase
                 order.OrderStatus,
                 customerFullName = order.customerFullName,
                 customerGender = order.customerGender,
+                customerPhone = order.customerPhone,
                 products = order.items,
                 order.DeliveryDate,
                 order.DeliveryTimeSlot,
@@ -217,6 +234,34 @@ public class OrdersController : ControllerBase
         return string.Equals(paymentStatus, "Đã thanh toán", StringComparison.OrdinalIgnoreCase)
             ? totalAmount
             : 0m;
+    }
+
+    // PATCH /api/orders/{id}/status
+    [HttpPatch("{id:int}/status")]
+    public async Task<IActionResult> UpdateOrderStatus(int id, [FromBody] UpdateOrderStatusRequest? request)
+    {
+        var requestedStatus = request?.OrderStatus?.Trim();
+        if (string.IsNullOrWhiteSpace(requestedStatus))
+            return BadRequest(new { message = "OrderStatus is required.", allowedStatuses = ValidOrderStatuses });
+
+        var validStatus = ValidOrderStatuses.FirstOrDefault(status =>
+            string.Equals(status, requestedStatus, StringComparison.OrdinalIgnoreCase));
+        if (validStatus == null)
+            return BadRequest(new { message = "Invalid OrderStatus.", allowedStatuses = ValidOrderStatuses });
+
+        var order = await _db.Orders.FirstOrDefaultAsync(order => order.OrderId == id);
+        if (order == null)
+            return NotFound(new { message = "Order not found." });
+
+        order.OrderStatus = validStatus;
+        await _db.SaveChangesAsync();
+
+        return Ok(new
+        {
+            message = "Order status updated successfully.",
+            orderId = order.OrderId,
+            orderStatus = order.OrderStatus
+        });
     }
 
     private async Task<IActionResult> GetOrdersAsync(string? status = null, bool excludeDeliveredAndCancelled = false)
@@ -328,4 +373,9 @@ public class CreateOrderRequest
     public DateOnly? DeliveryDate { get; set; }
     public string? DeliveryTimeSlot { get; set; }
     public string? PaymentGateway { get; set; }
+}
+
+public class UpdateOrderStatusRequest
+{
+    public string? OrderStatus { get; set; }
 }

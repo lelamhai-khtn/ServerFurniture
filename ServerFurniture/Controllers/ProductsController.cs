@@ -270,6 +270,123 @@ public class ProductsController : ControllerBase
         return CreatedAtAction(nameof(GetById), new { id = product.ProductId }, result);
     }
 
+    [HttpPut("{id:int}")]
+    [Consumes("multipart/form-data")]
+    public async Task<IActionResult> Update(int id, [FromForm] CreateProductRequest request)
+    {
+        var product = await _db.Products
+            .Include(p => p.Category)
+            .FirstOrDefaultAsync(p => p.ProductId == id);
+
+        if (product == null)
+            return NotFound(new { message = "Không tìm thấy sản phẩm" });
+
+        if (request == null || string.IsNullOrWhiteSpace(request.ProductName))
+            return BadRequest(new { message = "Tên sản phẩm không được để trống" });
+
+        var productName = request.ProductName.Trim();
+        if (productName.Length > 255)
+            return BadRequest(new { message = "Tên sản phẩm không được vượt quá 255 ký tự" });
+
+        if (request.CategoryId <= 0)
+            return BadRequest(new { message = "CategoryId không hợp lệ" });
+
+        var category = await _db.Categories.FirstOrDefaultAsync(c => c.CategoryId == request.CategoryId);
+        if (category == null)
+            return BadRequest(new { message = "Danh mục không tồn tại" });
+
+        if (request.Price <= 0)
+            return BadRequest(new { message = "Giá sản phẩm phải lớn hơn 0" });
+
+        if (string.IsNullOrWhiteSpace(request.BaseMaterial))
+            return BadRequest(new { message = "Chất liệu sản phẩm không được để trống" });
+
+        if (request.BaseMaterial.Trim().Length > 100)
+            return BadRequest(new { message = "Chất liệu sản phẩm không được vượt quá 100 ký tự" });
+
+        if (request.Color?.Length > 50)
+            return BadRequest(new { message = "Màu sắc không được vượt quá 50 ký tự" });
+
+        if (request.UpholsteryMaterial?.Length > 100)
+            return BadRequest(new { message = "Chất liệu bọc không được vượt quá 100 ký tự" });
+
+        if (request.StockQuantity < 0)
+            return BadRequest(new { message = "Số lượng tồn kho không được nhỏ hơn 0" });
+
+        if (request.DiscountPrice < 0 || request.DiscountPrice >= request.Price)
+            return BadRequest(new { message = "Giá giảm phải lớn hơn hoặc bằng 0 và nhỏ hơn giá gốc" });
+
+        if (request.ImageUrl is { Length: > 0 } imageFile)
+        {
+            var allowedExtensions = new[] { ".jpg", ".jpeg", ".png", ".gif" };
+            var fileExtension = Path.GetExtension(imageFile.FileName).ToLowerInvariant();
+            if (!allowedExtensions.Contains(fileExtension))
+                return BadRequest(new { message = "Chỉ hỗ trợ các định dạng: jpg, jpeg, png, gif" });
+
+            const long maxFileSize = 5 * 1024 * 1024;
+            if (imageFile.Length > maxFileSize)
+                return BadRequest(new { message = "Kích thước ảnh tối đa 5MB" });
+
+            var webRootPath = _webHostEnvironment.WebRootPath
+                ?? Path.Combine(_webHostEnvironment.ContentRootPath, "wwwroot");
+            var uploadsFolder = Path.Combine(webRootPath, "images");
+            Directory.CreateDirectory(uploadsFolder);
+
+            var fileName = $"{Guid.NewGuid()}{fileExtension}";
+            var filePath = Path.Combine(uploadsFolder, fileName);
+            await using (var stream = new FileStream(filePath, FileMode.Create))
+            {
+                await imageFile.CopyToAsync(stream);
+            }
+
+            product.ImageUrl = $"/images/{fileName}";
+        }
+
+        product.CategoryId = request.CategoryId;
+        product.Category = category;
+        product.ProductName = productName;
+        product.Description = request.Description?.Trim();
+        product.Price = request.Price;
+        product.DiscountPrice = request.DiscountPrice;
+        product.StockQuantity = request.StockQuantity ?? 0;
+        product.Color = request.Color?.Trim();
+        product.UpholsteryMaterial = request.UpholsteryMaterial?.Trim();
+        product.LengthCm = request.LengthCm;
+        product.WidthCm = request.WidthCm;
+        product.HeightCm = request.HeightCm;
+        product.WeightKg = request.WeightKg;
+        product.BaseMaterial = request.BaseMaterial.Trim();
+
+        await _db.SaveChangesAsync();
+
+        var baseUrl = $"{Request.Scheme}://{Request.Host}";
+        var wishlistedProductIds = await GetWishlistedProductIdsAsync(new[] { product.ProductId });
+        var result = MapProductResponse(product, baseUrl, wishlistedProductIds.Contains(product.ProductId));
+        return Ok(result);
+    }
+
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> Delete(int id)
+    {
+        var product = await _db.Products.FirstOrDefaultAsync(p => p.ProductId == id);
+        if (product == null)
+            return NotFound(new { message = "Không tìm thấy sản phẩm" });
+
+        var cartItems = await _db.Carts
+            .Where(c => c.ProductId == id)
+            .ToListAsync();
+        var wishlistItems = await _db.Wishlists
+            .Where(w => w.ProductId == id)
+            .ToListAsync();
+
+        _db.Carts.RemoveRange(cartItems);
+        _db.Wishlists.RemoveRange(wishlistItems);
+        _db.Products.Remove(product);
+        await _db.SaveChangesAsync();
+
+        return Ok(new { message = "Xóa sản phẩm thành công" });
+    }
+
     /// <summary>
     /// Lấy danh sách các sản phẩm mới nhất (mặc định lấy 5 sản phẩm mới nhất thuộc bất kỳ category nào)
     /// Endpoint: GET /api/products/newest?limit=5
